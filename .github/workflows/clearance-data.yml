@@ -79,14 +79,15 @@ jobs:
         # always time to publish inside the 6-hour limit.
         run: echo "JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - name: Get last week's file
+        env:
+          READ_TOKEN: ${{ secrets.APP_REPO_READ_TOKEN }}
         run: |
           # The public data branch has last week's files. The first run has none yet, so it is seeded once from the
           # private app repository's data branch.
           if ! git fetch --depth=1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" data:refs/remotes/origin/data 2>/dev/null; then
             echo "::notice title=First run::No data branch here yet, seeding last week's files from the app repository"
-            if git -C app fetch --depth=1 "https://x-access-token:${{ secrets.APP_REPO_READ_TOKEN }}@github.com/jfriedrichs/motorcoachnav.git" data 2>/dev/null; then
-              git fetch --depth=1 "$GITHUB_WORKSPACE/app" FETCH_HEAD:refs/remotes/origin/data
-            fi
+            git fetch --depth=1 "https://x-access-token:${READ_TOKEN}@github.com/jfriedrichs/motorcoachnav.git" data:refs/remotes/origin/data \
+              || echo "::warning title=Seeding::The app repository has no data branch either"
           fi
           if git rev-parse --verify -q origin/data >/dev/null; then
             git show origin/data:clearances.json > "$RUNNER_TEMP/previous.json" || true
