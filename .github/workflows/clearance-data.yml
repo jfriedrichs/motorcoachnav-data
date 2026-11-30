@@ -15,7 +15,8 @@
 # without building (splitting them by state first), which takes a few minutes.
 # Each build also writes states/: one low-clearance, one weight-limit and one railroad crossing file per state,
 # for phones that only download the states they drive in. The crossings come from USDOT's crossing inventory
-# and rail network, downloaded whole and matched to their rails as the app does.
+# and rail network, downloaded square by square and matched to their rails as the app does. crossings-fresh.json
+# records when each state last got fresh crossings, so the next run starts with the states longest without.
 # Triggers are only `schedule` and `workflow_dispatch`: never add pull_request_target or other triggers that run
 # on outside input, because this job holds a token for the private repository.
 name: Low clearance data
@@ -104,12 +105,17 @@ jobs:
           fi
           mkdir -p "$PREVIOUS_STATES"
           git archive origin/data states 2>/dev/null | tar -x -C "$PREVIOUS_STATES" || echo "No earlier state files"
+          # When each state last got fresh railroad crossings: states not reached last week go first (data branch only).
+          git show origin/data:crossings-fresh.json > "$PREVIOUS_STATES/crossings-fresh.json" 2>/dev/null || rm -f "$PREVIOUS_STATES/crossings-fresh.json"
           ls -la "$RUNNER_TEMP" | grep previous || echo "No earlier file"
       - name: Railroad crossings by state
         id: crossings
-        # A "publish last build only" run skips the download (an hour of waiting); the next step copies last week's files.
+        # A "publish last build only" run skips the download; the next step copies last week's files.
+        # Square by square, Minnesota first, then the states longest without fresh crossings; the builder stops
+        # starting squares after its own limit and states not reached keep last week's file. 75 minutes is the
+        # backstop for the builder's limit.
         if: ${{ !inputs.publish_only }}
-        timeout-minutes: 50
+        timeout-minutes: 75
         continue-on-error: true     # without new crossing files, phones keep last week's
         env:
           CROSSINGS_TEST: ${{ inputs.test_build && '1' || '0' }}
@@ -128,6 +134,11 @@ jobs:
             export DATA_FALLBACKS="$RUNNER_TEMP/ignored-fallbacks.txt"
           fi
           python3 "$BUILDER/keep_crossings.py" "$PREVIOUS_STATES" "$RUNNER_TEMP/out"
+          # The freshness record goes out again as it was if the step above didn't write a new one (skipped or
+          # stopped early), so next week's order doesn't start over.
+          if [ ! -s "$RUNNER_TEMP/out/crossings-fresh.json" ] && [ -s "$PREVIOUS_STATES/crossings-fresh.json" ]; then
+            cp "$PREVIOUS_STATES/crossings-fresh.json" "$RUNNER_TEMP/out/crossings-fresh.json"
+          fi
       - name: Work out how long the build may take
         # The build must end 5 h 30 into the job, leaving half an hour to publish (below).
         if: ${{ !inputs.publish_only }}
@@ -196,6 +207,7 @@ jobs:
           if [ -f weights.json ]; then git add weights.json; fi
           if [ -f nationwide.json ]; then git add nationwide.json; fi
           if [ -f history.json ]; then git add history.json; fi
+          if [ -f crossings-fresh.json ]; then git add crossings-fresh.json; fi
           if [ -d states ]; then git add states; fi
           git commit -q -m "Low clearance data, $(date -u +%Y-%m-%d)"
           REMOTE="https://x-access-token:${TOKEN}@github.com/${{ github.repository }}.git"
