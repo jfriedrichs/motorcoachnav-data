@@ -119,9 +119,14 @@ jobs:
       - name: Keep last week's crossing files where this week's are missing
         # The step above can be stopped by its time limit before it copies last week's files (Nov 8, 2026: 49.6 of
         # 50 minutes). Without this, those states' files would vanish from every phone and from next week's fallback.
+        # On a "publish last build only" run the crossings step is skipped on purpose, so copying last week's files is
+        # expected there: the script still copies them, but its fallback note goes to a scratch file, not the report.
         if: always()
         run: |
           mkdir -p "$RUNNER_TEMP/out"
+          if [ "${{ inputs.publish_only }}" = "true" ]; then
+            export DATA_FALLBACKS="$RUNNER_TEMP/ignored-fallbacks.txt"
+          fi
           python3 "$BUILDER/keep_crossings.py" "$PREVIOUS_STATES" "$RUNNER_TEMP/out"
       - name: Work out how long the build may take
         # The build must end 5 h 30 into the job, leaving half an hour to publish (below).
