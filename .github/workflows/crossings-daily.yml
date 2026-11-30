@@ -1,0 +1,187 @@
+# Refreshes railroad crossings every day for the few states with the oldest crossing data, and publishes them to
+# this repository's `main` branch (where the app downloads) and `data` branch (where the weekly build reads).
+# Low clearances and weight limits stay on the weekly Sunday run (clearance-data.yml), which no longer touches
+# crossings.
+#
+# Each run starts from the files currently published on `data` (a complete copy), asks FRA's server for the
+# `states` states longest without a fresh file (`crossings-fresh.json` says which; default 7, so all 49 take about a
+# week), and publishes the same files with only these changed: states/crossings-XX.json for the states that updated,
+# states/index.json and crossings-fresh.json. Before publishing, the run checks that every other file (nationwide.json,
+# clearances, weights, README, history) is byte-for-byte what was published, so phones' tag checks skip them.
+# A state that came back short keeps its file and is tried again the next day (the builder's guard, MYM-15).
+#
+# Status: green when some state updated, with the run summary listing the states that weren't and why. Red when no
+# state updated, or any state has gone 10 days without fresh crossings (a full cycle is about 7 days), or the build
+# or publish failed.
+#
+# Shares its concurrency group with the weekly workflow: each publishes a whole new commit, so they must not run at
+# the same time. The daily run is at 06:47 UTC, before the Sunday build (08:17) starts; if a run is still going when
+# the next one is due, the next waits.
+# The builder sources come from the private app repository jfriedrichs/motorcoachnav with a read-only token
+# (secret APP_REPO_READ_TOKEN). Triggers are only `schedule` and `workflow_dispatch`: never add pull_request_target
+# or other triggers that run on outside input, because this job holds a token for the private repository.
+# A manual run with "Test build" ticked does Minnesota alone and publishes nothing.
+name: Railroad crossings (daily)
+
+on:
+  schedule:
+    - cron: "47 6 * * *"        # every day, 06:47 UTC
+  workflow_dispatch:
+    inputs:
+      states:
+        description: How many of the oldest states to refresh (1 to 15; blank is 7)
+        type: string
+        default: "7"
+      test_build:
+        description: Test build (Minnesota only, nothing is published)
+        type: boolean
+        default: false
+
+permissions: {}
+
+concurrency:
+  # The same group as the weekly workflow (clearance-data.yml): never two publishes at once.
+  group: clearance-data-${{ inputs.test_build && 'test' || 'build' }}
+  cancel-in-progress: false
+
+jobs:
+  crossings:
+    name: Refresh the oldest states and publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    env:
+      DATA_FALLBACKS: ${{ github.workspace }}/../fallbacks.txt
+      BUILDER: ${{ github.workspace }}/app/Tools/DataBuilder
+    steps:
+      - name: Check the read token for the app repository is set
+        env:
+          READ_TOKEN: ${{ secrets.APP_REPO_READ_TOKEN }}
+        run: |
+          if [ -z "$READ_TOKEN" ]; then
+            echo "::error title=Missing secret::Add the APP_REPO_READ_TOKEN secret (read-only token for jfriedrichs/motorcoachnav)"
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: jfriedrichs/motorcoachnav
+          ref: main
+          token: ${{ secrets.APP_REPO_READ_TOKEN }}
+          path: app
+          persist-credentials: false
+      - name: Get the published files
+        run: |
+          # A complete copy of what's published: the daily run changes some of its files and publishes all of it.
+          # With no data branch there is nothing to refresh: the weekly run creates it.
+          if ! git fetch --depth=1 "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" data:refs/remotes/origin/data; then
+            echo "::error title=No data branch::Nothing to refresh yet: run the weekly workflow first"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/snapshot" "$RUNNER_TEMP/out"
+          git archive origin/data | tar -x -C "$RUNNER_TEMP/snapshot"
+          cp -a "$RUNNER_TEMP/snapshot/." "$RUNNER_TEMP/out/"
+          if [ ! -s "$RUNNER_TEMP/snapshot/crossings-fresh.json" ]; then
+            echo "::warning title=Freshness record::No crossings-fresh.json yet: every state counts as new, so they go in alphabetical order"
+          fi
+          ls "$RUNNER_TEMP/snapshot/states" | wc -l
+      - name: Railroad crossings for the oldest states
+        id: crossings
+        # The builder stops starting squares after 50 minutes and keeps the files of states it didn't reach; 75 minutes
+        # is the backstop. A normal day is a few minutes.
+        timeout-minutes: 75
+        continue-on-error: true     # without new crossing files, phones keep the published ones
+        env:
+          CROSSINGS_LIMIT: ${{ inputs.states || '7' }}
+          CROSSINGS_TEST: ${{ inputs.test_build && '1' || '0' }}
+          CROSSINGS_MINUTES: "50"
+          # A full cycle is about 7 days at 7 states a day: 10 days without fresh crossings means a state keeps failing.
+          CROSSINGS_STALE_DAYS: "10"
+        run: |
+          case "$CROSSINGS_LIMIT" in
+            ''|*[!0-9]*) echo "::error title=States::'$CROSSINGS_LIMIT' is not a number of states"; exit 1 ;;
+          esac
+          if [ "$CROSSINGS_LIMIT" -lt 1 ] || [ "$CROSSINGS_LIMIT" -gt 15 ]; then
+            echo "::error title=States::Refresh between 1 and 15 states a day, not $CROSSINGS_LIMIT"
+            exit 1
+          fi
+          bash "$BUILDER/build.sh" crossings "$RUNNER_TEMP/snapshot" "$RUNNER_TEMP/out"
+      - name: Put the published crossing file back for any state that came out missing or cut off
+        # Backstop for a step stopped by its time limit part-way (see keep_crossings.py). `out` started as a copy of
+        # the published files, so a missing file can only mean the builder removed it.
+        if: ${{ !cancelled() }}
+        run: python3 "$BUILDER/keep_crossings.py" "$RUNNER_TEMP/snapshot" "$RUNNER_TEMP/out"
+      - name: Check only crossing files changed
+        # Publishing replaces everything on main and data with `out`: a changed or missing file other than the
+        # crossing files would reach every phone. Better to publish nothing than that.
+        id: check
+        if: ${{ !cancelled() && !inputs.test_build }}
+        run: |
+          bad=""
+          cd "$RUNNER_TEMP/snapshot"
+          while IFS= read -r f; do
+            case "$f" in
+              ./states/crossings-*.json|./states/index.json|./crossings-fresh.json)
+                [ -s "$RUNNER_TEMP/out/$f" ] || bad="$bad $f(missing)"
+                ;;
+              *)
+                cmp -s "$f" "$RUNNER_TEMP/out/$f" || bad="$bad $f"
+                ;;
+            esac
+          done < <(find . -type f | sort)
+          if [ -n "$bad" ]; then
+            echo "::error title=Not published::Files that must not change are different or missing, so nothing was published:$bad"
+            exit 1
+          fi
+          # Anything new in `out` other than crossing files would be published too.
+          extra=$(cd "$RUNNER_TEMP/out" && find . -type f | sort | while IFS= read -r f; do [ -e "$RUNNER_TEMP/snapshot/$f" ] || echo "$f"; done | tr '\n' ' ')
+          if [ -n "$extra" ]; then
+            echo "::error title=Not published::Unexpected new files, so nothing was published: $extra"
+            exit 1
+          fi
+          changed=$(diff -rq "$RUNNER_TEMP/snapshot" "$RUNNER_TEMP/out" | sed -e 's#.*/states/##' -e 's#^Files .*/\(crossings-[A-Za-z]*\.json\) and.*#\1#' | tr '\n' ' ' || true)
+          if diff -rq "$RUNNER_TEMP/snapshot" "$RUNNER_TEMP/out" >/dev/null; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Nothing changed: nothing to publish"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Only crossing files changed: $changed"
+          fi
+      - name: Publish to the main and data branches
+        if: ${{ !cancelled() && steps.check.outcome == 'success' && steps.check.outputs.changed == 'true' && !inputs.test_build }}
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP/out"
+          git init -q -b data
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Railroad crossings, $(date -u +%Y-%m-%d)"
+          REMOTE="https://x-access-token:${TOKEN}@github.com/${{ github.repository }}.git"
+          # One commit, replaced each time, as in the weekly run (see clearance-data.yml). The commit has no workflow
+          # file: that lives on the default `workflow` branch.
+          git push -q --force "$REMOTE" data
+          git push -q --force "$REMOTE" data:main
+          echo "::notice title=Published::The crossing files are on the main and data branches"
+      - name: Report
+        # Anything that fell back or went wrong turns the run red after publishing what could be published, so GitHub
+        # emails a failed run. A day where some states didn't update stays green: the builder lists them on the run's
+        # summary page (its guard warnings don't count as fallbacks).
+        if: always() && !inputs.test_build
+        run: |
+          if [ "${{ steps.crossings.outcome }}" = "failure" ]; then
+            echo "Railroad crossings: the step failed or ran out of time" >> "$DATA_FALLBACKS"
+          fi
+          if [ "${{ steps.check.outcome }}" != "success" ]; then
+            echo "Nothing was published today: phones keep the published data" >> "$DATA_FALLBACKS"
+          fi
+          if [ -s "$DATA_FALLBACKS" ]; then
+            echo "::error title=Today's crossings fell back in places::$(sort -u "$DATA_FALLBACKS" | tr '\n' ' ')"
+            sort -u "$DATA_FALLBACKS"
+            exit 1
+          fi
+          echo "Crossings refreshed"

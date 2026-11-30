@@ -1,6 +1,8 @@
-# Builds the nationwide low-clearance, weight-limit and railroad crossing files every week and publishes them to this
+# Builds the nationwide low-clearance and weight-limit files every week and publishes them to this
 # repository's `main` branch, where the app downloads them, and to its `data` branch, where next week's build picks up
 # last week's files (both get the same single commit).
+# Railroad crossings are NOT built here any more: crossings-daily.yml refreshes the oldest few states every day. This
+# run publishes the crossing files and crossings-fresh.json exactly as the daily run last left them.
 # This workflow file lives on the `workflow` branch, which is the repository's default branch: scheduled workflows run
 # from the default branch, and the weekly force-push to `main` replaces everything on it, so `main` holds only data.
 # This workflow lives in the public data repository so its Actions minutes are free. The builder sources
@@ -14,11 +16,10 @@
 # A manual run with "Publish last build only" ticked republishes the current `data` branch files to `main` and `data`
 # without building (splitting them by state first), which takes a few minutes.
 # Each build also writes states/: one low-clearance, one weight-limit and one railroad crossing file per state,
-# for phones that only download the states they drive in. The crossings come from USDOT's crossing inventory
-# and rail network, downloaded square by square and matched to their rails as the app does. crossings-fresh.json
-# records when each state last got fresh crossings, so the next run starts with the states longest without.
+# for phones that only download the states they drive in. The crossing files are the daily run's, carried over.
 # Triggers are only `schedule` and `workflow_dispatch`: never add pull_request_target or other triggers that run
 # on outside input, because this job holds a token for the private repository.
+# The daily crossings workflow shares this concurrency group: the two never publish at the same time.
 name: Low clearance data
 
 on:
@@ -39,7 +40,7 @@ permissions: {}
 
 concurrency:
   # Test runs get their own queue: GitHub keeps one waiting run per group and cancels it for a newer one, so a
-  # test run could cancel a Sunday run waiting behind another.
+  # test run could cancel a Sunday run waiting behind another. crossings-daily.yml uses the same groups.
   group: clearance-data-${{ inputs.test_build && 'test' || 'build' }}
   cancel-in-progress: false
 
@@ -79,8 +80,8 @@ jobs:
           path: app
           persist-credentials: false
       - name: Note when the job started
-        # The builder stops looking up bridge outlines 4 h 45 into the job (crossing step included), so there's
-        # always time to publish inside the 6-hour limit.
+        # The builder stops looking up bridge outlines 4 h 45 into the job, so there's always time to publish inside
+        # the 6-hour limit.
         run: echo "JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - name: Get last week's file
         env:
@@ -105,38 +106,19 @@ jobs:
           fi
           mkdir -p "$PREVIOUS_STATES"
           git archive origin/data states 2>/dev/null | tar -x -C "$PREVIOUS_STATES" || echo "No earlier state files"
-          # When each state last got fresh railroad crossings: states not reached last week go first (data branch only).
+          # When each state last got fresh railroad crossings (the daily run's record, data branch only).
           git show origin/data:crossings-fresh.json > "$PREVIOUS_STATES/crossings-fresh.json" 2>/dev/null || rm -f "$PREVIOUS_STATES/crossings-fresh.json"
           ls -la "$RUNNER_TEMP" | grep previous || echo "No earlier file"
-      - name: Railroad crossings by state
-        id: crossings
-        # A "publish last build only" run skips the download; the next step copies last week's files.
-        # Square by square, Minnesota first, then the states longest without fresh crossings; the builder stops
-        # starting squares after its own limit and states not reached keep last week's file. 75 minutes is the
-        # backstop for the builder's limit.
-        if: ${{ !inputs.publish_only }}
-        timeout-minutes: 75
-        continue-on-error: true     # without new crossing files, phones keep last week's
-        env:
-          CROSSINGS_TEST: ${{ inputs.test_build && '1' || '0' }}
-        run: |
-          mkdir -p "$RUNNER_TEMP/out"
-          bash "$BUILDER/build.sh" crossings "$PREVIOUS_STATES" "$RUNNER_TEMP/out" || { echo "::warning title=Railroad crossings::Not built this time"; echo "Railroad crossings: not built this time" >> "$DATA_FALLBACKS"; }
-      - name: Keep last week's crossing files where this week's are missing
-        # The step above can be stopped by its time limit before it copies last week's files (Nov 8, 2026: 49.6 of
-        # 50 minutes). Without this, those states' files would vanish from every phone and from next week's fallback.
-        # On a "publish last build only" run the crossings step is skipped on purpose, so copying last week's files is
-        # expected there: the script still copies them, but its fallback note goes to a scratch file, not the report.
+      - name: Carry the daily crossing files and freshness record over
+        # The daily run owns the crossing files: they go out exactly as published, with the files below built around
+        # them. keep_crossings.py copies them (and fixes their counts in states/index.json) because this run builds
+        # none, so its fallback note goes to a scratch file, not the report.
         if: always()
         run: |
           mkdir -p "$RUNNER_TEMP/out"
-          if [ "${{ inputs.publish_only }}" = "true" ]; then
-            export DATA_FALLBACKS="$RUNNER_TEMP/ignored-fallbacks.txt"
-          fi
+          export DATA_FALLBACKS="$RUNNER_TEMP/ignored-fallbacks.txt"
           python3 "$BUILDER/keep_crossings.py" "$PREVIOUS_STATES" "$RUNNER_TEMP/out"
-          # The freshness record goes out again as it was if the step above didn't write a new one (skipped or
-          # stopped early), so next week's order doesn't start over.
-          if [ ! -s "$RUNNER_TEMP/out/crossings-fresh.json" ] && [ -s "$PREVIOUS_STATES/crossings-fresh.json" ]; then
+          if [ -s "$PREVIOUS_STATES/crossings-fresh.json" ]; then
             cp "$PREVIOUS_STATES/crossings-fresh.json" "$RUNNER_TEMP/out/crossings-fresh.json"
           fi
       - name: Work out how long the build may take
@@ -151,7 +133,7 @@ jobs:
         id: build
         if: ${{ !inputs.publish_only }}
         # The builder stops on its own (map step 3 h 30 and outlines 4 h 45 into the job); this limit is a backstop
-        # so the step fails and last week's low clearances go out with this week's crossings, rather than GitHub
+        # so the step fails and last week's low clearances go out with the crossings, rather than GitHub
         # stopping the whole job at 6 hours with nothing published (Nov 22, 2026).
         timeout-minutes: ${{ fromJSON(env.BUILD_MINUTES || '280') }}
         run: bash "$BUILDER/build.sh" "${{ inputs.test_build && 'test' || 'full' }}" "$RUNNER_TEMP/previous.json" "$RUNNER_TEMP/out" "$RUNNER_TEMP/previous-weights.json"
@@ -164,11 +146,11 @@ jobs:
           git show origin/data:weights.json > "$RUNNER_TEMP/out/weights.json" 2>/dev/null || rm -f "$RUNNER_TEMP/out/weights.json"
           bash "$BUILDER/build.sh" split "" "$RUNNER_TEMP/out" || { echo "::warning title=State files::Not split by state this time"; echo "State files: not split by state this time" >> "$DATA_FALLBACKS"; }
       - name: Use last week's low clearances where this week's build didn't finish
-        # Publish what was built (this week's railroad crossings) with last week's low clearances and weight limits,
-        # rather than nothing (Nov 22, 2026: the map servers stopped answering and nothing went out at all).
+        # Publish the carried-over crossings with last week's low clearances and weight limits, rather than nothing
+        # (Nov 22, 2026: the map servers stopped answering and nothing went out at all).
         if: ${{ !cancelled() && !inputs.publish_only && !inputs.test_build && steps.build.outcome != 'success' }}
         run: |
-          echo "Low clearances: this week's build didn't finish, so last week's low clearances and weight limits go out with this week's railroad crossings" >> "$DATA_FALLBACKS"
+          echo "Low clearances: this week's build didn't finish, so last week's low clearances and weight limits go out with the current railroad crossings" >> "$DATA_FALLBACKS"
           git show origin/data:clearances.json > "$RUNNER_TEMP/out/clearances.json"
           git show origin/data:README.md > "$RUNNER_TEMP/out/README.md"
           git show origin/data:weights.json > "$RUNNER_TEMP/out/weights.json" 2>/dev/null || rm -f "$RUNNER_TEMP/out/weights.json"
@@ -224,9 +206,6 @@ jobs:
         # what could be published, so GitHub emails a failed run.
         if: always() && !inputs.test_build
         run: |
-          if [ "${{ steps.crossings.outcome }}" = "failure" ]; then
-            echo "Railroad crossings: the step failed or ran out of time" >> "$DATA_FALLBACKS"
-          fi
           # A build that stopped or ran out of time used to read "Everything was built fresh" (Nov 22, 2026).
           case "${{ steps.build.outcome }}" in
             failure|cancelled) echo "Low clearances: the build stopped or ran out of time" >> "$DATA_FALLBACKS" ;;
