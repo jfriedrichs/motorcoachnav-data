@@ -136,8 +136,9 @@ jobs:
             echo "::error title=Not published::Files that must not change are different or missing, so nothing was published:$bad"
             exit 1
           fi
-          # Anything new in `out` other than crossing files would be published too.
-          extra=$(cd "$RUNNER_TEMP/out" && find . -type f | sort | while IFS= read -r f; do [ -e "$RUNNER_TEMP/snapshot/$f" ] || echo "$f"; done | tr '\n' ' ')
+          # Anything new in `out` other than crossing files would be published too. crossings-fresh.json is new on the
+          # first daily run, before any run has published one.
+          extra=$(cd "$RUNNER_TEMP/out" && find . -type f | sort | while IFS= read -r f; do [ "$f" = ./crossings-fresh.json ] || [ -e "$RUNNER_TEMP/snapshot/$f" ] || echo "$f"; done | tr '\n' ' ')
           if [ -n "$extra" ]; then
             echo "::error title=Not published::Unexpected new files, so nothing was published: $extra"
             exit 1
