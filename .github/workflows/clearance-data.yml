@@ -1,5 +1,8 @@
 # Builds the nationwide low-clearance, weight-limit and railroad crossing files every week and publishes them to this
-# repository's `data` branch, where the app downloads them and where next week's build picks up last week's files.
+# repository's `main` branch, where the app downloads them, and to its `data` branch, where next week's build picks up
+# last week's files (both get the same single commit).
+# This workflow file lives on the `workflow` branch, which is the repository's default branch: scheduled workflows run
+# from the default branch, and the weekly force-push to `main` replaces everything on it, so `main` holds only data.
 # This workflow lives in the public data repository so its Actions minutes are free. The builder sources
 # (Tools/DataBuilder and the model/service files build.sh copies) are checked out from the private app repository
 # jfriedrichs/motorcoachnav with a read-only token.
@@ -8,8 +11,8 @@
 #
 # Repository secret (Settings > Secrets and variables > Actions):
 #   APP_REPO_READ_TOKEN   A fine-grained token with Contents: Read-only on jfriedrichs/motorcoachnav only.
-# A manual run with "Publish last build only" ticked republishes the current `data` branch files without building
-# (splitting them by state first), which takes a few minutes.
+# A manual run with "Publish last build only" ticked republishes the current `data` branch files to `main` and `data`
+# without building (splitting them by state first), which takes a few minutes.
 # Each build also writes states/: one low-clearance, one weight-limit and one railroad crossing file per state,
 # for phones that only download the states they drive in. The crossings come from USDOT's crossing inventory
 # and rail network, downloaded whole and matched to their rails as the app does.
@@ -23,7 +26,7 @@ on:
   workflow_dispatch:
     inputs:
       publish_only:
-        description: Publish last build only (republish the data branch files, no new build)
+        description: Publish last build only (republish the data branch files to main, no new build)
         type: boolean
         default: false
       test_build:
@@ -104,6 +107,8 @@ jobs:
           ls -la "$RUNNER_TEMP" | grep previous || echo "No earlier file"
       - name: Railroad crossings by state
         id: crossings
+        # A "publish last build only" run skips the download (an hour of waiting); the next step copies last week's files.
+        if: ${{ !inputs.publish_only }}
         timeout-minutes: 50
         continue-on-error: true     # without new crossing files, phones keep last week's
         env:
@@ -115,7 +120,9 @@ jobs:
         # The step above can be stopped by its time limit before it copies last week's files (Nov 8, 2026: 49.6 of
         # 50 minutes). Without this, those states' files would vanish from every phone and from next week's fallback.
         if: always()
-        run: python3 "$BUILDER/keep_crossings.py" "$PREVIOUS_STATES" "$RUNNER_TEMP/out"
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          python3 "$BUILDER/keep_crossings.py" "$PREVIOUS_STATES" "$RUNNER_TEMP/out"
       - name: Work out how long the build may take
         # The build must end 5 h 30 into the job, leaving half an hour to publish (below).
         if: ${{ !inputs.publish_only }}
@@ -171,7 +178,7 @@ jobs:
             exit 1
           fi
           echo "Every file published last week is here"
-      - name: Publish to the data branch
+      - name: Publish to the main and data branches
         if: ${{ !cancelled() && steps.check.outcome == 'success' && !inputs.test_build }}
         env:
           TOKEN: ${{ github.token }}
@@ -186,9 +193,14 @@ jobs:
           if [ -f history.json ]; then git add history.json; fi
           if [ -d states ]; then git add states; fi
           git commit -q -m "Low clearance data, $(date -u +%Y-%m-%d)"
-          # One commit, replaced each week, so the branch stays the size of one build.
-          git push -q --force "https://x-access-token:${TOKEN}@github.com/${{ github.repository }}.git" data
-          echo "::notice title=Published::The data files are on the data branch"
+          REMOTE="https://x-access-token:${TOKEN}@github.com/${{ github.repository }}.git"
+          # One commit, replaced each week, so each branch stays the size of one build. `data` is where next week's
+          # build reads from; `main` is where the app downloads from (phones already installed read `main`). The
+          # commit has no workflow file: that lives on the default `workflow` branch, so this push needs no
+          # workflow permission and nothing on `main` can break the schedule.
+          git push -q --force "$REMOTE" data
+          git push -q --force "$REMOTE" data:main
+          echo "::notice title=Published::The data files are on the main and data branches"
       - name: Report a bad week
         # Fallbacks keep phones working, but they used to leave the run green (Nov 8, 2026: the crossing step ran out
         # of time and nobody heard). Anything that fell back or went wrong now turns the run red after publishing
