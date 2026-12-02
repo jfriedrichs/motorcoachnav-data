@@ -35,6 +35,10 @@ on:
         description: Test build (short build, nothing is published)
         type: boolean
         default: false
+      app_ref:
+        description: App repository branch to take the builder from (main unless trying a change)
+        type: string
+        default: main
 
 permissions: {}
 
@@ -75,13 +79,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: jfriedrichs/motorcoachnav
-          ref: main
+          ref: ${{ inputs.app_ref || 'main' }}
           token: ${{ secrets.APP_REPO_READ_TOKEN }}
           path: app
           persist-credentials: false
       - name: Note when the job started
-        # The builder stops looking up bridge outlines 4 h 45 into the job, so there's always time to publish inside
-        # the 6-hour limit.
+        # The builder's map step stops 4 h 15 into the job and its bridge outline lookups 5 h 05 in, so there's always
+        # time to publish inside the 6-hour limit.
         run: echo "JOB_STARTED=$(date +%s)" >> "$GITHUB_ENV"
       - name: Get last week's file
         env:
@@ -111,13 +115,13 @@ jobs:
           ls -la "$RUNNER_TEMP" | grep previous || echo "No earlier file"
       - name: Carry the daily crossing files and freshness record over
         # The daily run owns the crossing files: they go out exactly as published, with the files below built around
-        # them. keep_crossings.py copies them (and fixes their counts in states/index.json) because this run builds
-        # none, so its fallback note goes to a scratch file, not the report.
+        # them. keep_crossings.py --carry copies them (and fixes their counts in states/index.json) without a warning,
+        # since this run builds none on purpose; it warns, and the run turns red, only when a published crossing file
+        # is itself missing, unreadable or cut short (MYM-37).
         if: always()
         run: |
           mkdir -p "$RUNNER_TEMP/out"
-          export DATA_FALLBACKS="$RUNNER_TEMP/ignored-fallbacks.txt"
-          python3 "$BUILDER/keep_crossings.py" "$PREVIOUS_STATES" "$RUNNER_TEMP/out"
+          python3 "$BUILDER/keep_crossings.py" --carry "$PREVIOUS_STATES" "$RUNNER_TEMP/out"
           if [ -s "$PREVIOUS_STATES/crossings-fresh.json" ]; then
             cp "$PREVIOUS_STATES/crossings-fresh.json" "$RUNNER_TEMP/out/crossings-fresh.json"
           fi
@@ -132,7 +136,7 @@ jobs:
       - name: Build the file
         id: build
         if: ${{ !inputs.publish_only }}
-        # The builder stops on its own (map step 3 h 30 and outlines 4 h 45 into the job); this limit is a backstop
+        # The builder stops on its own (map step 4 h 15 and outlines 5 h 05 into the job); this limit is a backstop
         # so the step fails and last week's low clearances go out with the crossings, rather than GitHub
         # stopping the whole job at 6 hours with nothing published (Nov 22, 2026).
         timeout-minutes: ${{ fromJSON(env.BUILD_MINUTES || '280') }}
