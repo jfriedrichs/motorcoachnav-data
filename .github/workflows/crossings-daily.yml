@@ -21,6 +21,9 @@
 # (secret APP_REPO_READ_TOKEN). Triggers are only `schedule` and `workflow_dispatch`: never add pull_request_target
 # or other triggers that run on outside input, because this job holds a token for the private repository.
 # A manual run with "Test build" ticked does Minnesota alone and publishes nothing.
+# A manual run can also name the states to refresh instead of a number (e.g. "MN, WI, IA"): just those are built,
+# in that order, whatever their age (CROSSINGS_STATES in the builder; Josh's choice, Dec 6, 2026). A code that isn't
+# one of the lower 48 or DC stops the run before anything is downloaded.
 name: Railroad crossings (daily)
 
 on:
@@ -29,7 +32,7 @@ on:
   workflow_dispatch:
     inputs:
       states:
-        description: How many of the oldest states to refresh (1 to 15; blank is 7)
+        description: How many of the oldest states to refresh (1 to 15; blank is 7), or which ones, like MN, WI, IA
         type: string
         default: "7"
       test_build:
@@ -95,19 +98,30 @@ jobs:
         timeout-minutes: 75
         continue-on-error: true     # without new crossing files, phones keep the published ones
         env:
-          CROSSINGS_LIMIT: ${{ inputs.states || '7' }}
+          STATES_INPUT: ${{ inputs.states || '7' }}
           CROSSINGS_TEST: ${{ inputs.test_build && '1' || '0' }}
           CROSSINGS_MINUTES: "50"
           # A full cycle is about 7 days at 7 states a day: 10 days without fresh crossings means a state keeps failing.
           CROSSINGS_STALE_DAYS: "10"
         run: |
-          case "$CROSSINGS_LIMIT" in
-            ''|*[!0-9]*) echo "::error title=States::'$CROSSINGS_LIMIT' is not a number of states"; exit 1 ;;
+          # A number: that many of the oldest states. Letters: those states (the builder checks each code).
+          case "$STATES_INPUT" in
+            *[!0-9]*)
+              if ! printf '%s' "$STATES_INPUT" | grep -Eq '^[A-Za-z, ]+$'; then
+                echo "::error title=States::'$STATES_INPUT' is neither a number of states nor a list of state codes like MN, WI, IA"
+                exit 1
+              fi
+              export CROSSINGS_STATES="$STATES_INPUT"
+              echo "Refreshing the states named: $CROSSINGS_STATES"
+              ;;
+            *)
+              if [ "$STATES_INPUT" -lt 1 ] || [ "$STATES_INPUT" -gt 15 ]; then
+                echo "::error title=States::Refresh between 1 and 15 states a day, not $STATES_INPUT"
+                exit 1
+              fi
+              export CROSSINGS_LIMIT="$STATES_INPUT"
+              ;;
           esac
-          if [ "$CROSSINGS_LIMIT" -lt 1 ] || [ "$CROSSINGS_LIMIT" -gt 15 ]; then
-            echo "::error title=States::Refresh between 1 and 15 states a day, not $CROSSINGS_LIMIT"
-            exit 1
-          fi
           bash "$BUILDER/build.sh" crossings "$RUNNER_TEMP/snapshot" "$RUNNER_TEMP/out"
       - name: Put the published crossing file back for any state that came out missing or cut off
         # Backstop for a step stopped by its time limit part-way (see keep_crossings.py). `out` started as a copy of
