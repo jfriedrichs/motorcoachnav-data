@@ -166,6 +166,7 @@ jobs:
             echo "Only crossing files changed: $changed"
           fi
       - name: Publish to the main and data branches
+        id: publish
         if: ${{ !cancelled() && steps.check.outcome == 'success' && steps.check.outputs.changed == 'true' && !inputs.test_build }}
         env:
           TOKEN: ${{ github.token }}
@@ -182,6 +183,15 @@ jobs:
           git push -q --force "$REMOTE" data
           git push -q --force "$REMOTE" data:main
           echo "::notice title=Published::The crossing files are on the main and data branches"
+      - name: Copy the files to Cloudflare
+        # Phones download from https://data.motorcoachnav.com/ (Cloudflare R2) since Dec 2026, with this repo's main
+        # branch as their backup and for older builds. A problem here turns the run red; GitHub's copy is already out.
+        if: ${{ !cancelled() && steps.publish.outcome == 'success' }}
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: bash ci/cloudflare-upload.sh "$RUNNER_TEMP/out"
       - name: Report
         # Anything that fell back or went wrong turns the run red after publishing what could be published, so GitHub
         # emails a failed run. A day where some states didn't update stays green: the builder lists them on the run's

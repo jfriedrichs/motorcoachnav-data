@@ -1,0 +1,39 @@
+# Copies what's published on the data branch to Cloudflare R2 (https://data.motorcoachnav.com/) by hand, without a
+# new build: to fill the bucket the first time, or to put it right after a failed copy. The weekly and daily runs
+# copy their files there on their own after publishing.
+name: Copy published data to Cloudflare
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # The same group as the weekly and daily runs: never copying while they publish.
+  group: clearance-data-build
+
+jobs:
+  copy:
+    name: Copy the data branch to Cloudflare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      DATA_FALLBACKS: ${{ github.workspace }}/../fallbacks.txt
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: data
+          path: published
+          persist-credentials: false
+      - name: Copy the files to Cloudflare
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          bash ci/cloudflare-upload.sh published
+          if [ -s "$DATA_FALLBACKS" ]; then cat "$DATA_FALLBACKS"; exit 1; fi

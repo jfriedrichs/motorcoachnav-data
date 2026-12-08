@@ -181,6 +181,7 @@ jobs:
           fi
           echo "Every file published last week is here"
       - name: Publish to the main and data branches
+        id: publish
         if: ${{ !cancelled() && steps.check.outcome == 'success' && !inputs.test_build }}
         env:
           TOKEN: ${{ github.token }}
@@ -204,6 +205,15 @@ jobs:
           git push -q --force "$REMOTE" data
           git push -q --force "$REMOTE" data:main
           echo "::notice title=Published::The data files are on the main and data branches"
+      - name: Copy the files to Cloudflare
+        # Phones download from https://data.motorcoachnav.com/ (Cloudflare R2) since Dec 2026, with this repo's main
+        # branch as their backup and for older builds. A problem here turns the run red; GitHub's copy is already out.
+        if: ${{ !cancelled() && steps.publish.outcome == 'success' }}
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: bash ci/cloudflare-upload.sh "$RUNNER_TEMP/out"
       - name: Report a bad week
         # Fallbacks keep phones working, but they used to leave the run green (Nov 8, 2026: the crossing step ran out
         # of time and nobody heard). Anything that fell back or went wrong now turns the run red after publishing
